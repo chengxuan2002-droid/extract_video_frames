@@ -8,6 +8,7 @@ import argparse
 import cv2
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
 from dataclasses import dataclass, field
@@ -104,7 +105,19 @@ class VideoFrameExtractor:
         self.extracted_count = 0
 
     def get_video_info(self) -> VideoInfo:
-        """获取视频文件详细信息"""
+        """
+        获取视频文件详细信息（增强版：修复OpenCV属性读取不准确的bug）
+        
+        已知问题：
+        - OpenCV的CAP_PROP_FRAME_COUNT对某些MP4/H264编码返回错误值
+        - 本方法通过多重验证确保信息准确
+        
+        策略：
+        1. 优先使用OpenCV属性
+        2. 文件大小与帧数合理性检查
+        3. 如检测异常，启用逐帧扫描或末帧定位验证
+        4. 通过实际读取帧验证分辨率
+        """
         if not os.path.exists(self.config.input_video):
             raise FileNotFoundError(f"视频文件不存在: {self.config.input_video}")
 
@@ -113,14 +126,57 @@ class VideoFrameExtractor:
             raise ValueError(f"无法打开视频文件: {self.config.input_video}")
 
         try:
+            # 获取基本属性
             fps = cap.get(cv2.CAP_PROP_FPS)
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            reported_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            height = int(cv2.CAP_PROP_FRAME_HEIGHT)
             codec = cap.get(cv2.CAP_PROP_FOURCC)
 
-            # 计算实际时长（避免fps为0的情况）
-            if fps > 0:
+            # 获取文件大小用于合理性判断
+            file_size_mb = os.path.getsize(self.config.input_video) / (1024 * 1024)
+
+            # ========== 关键修复：验证并纠正总帧数 ==========
+            
+            # 方法1：通过实际读取第一帧来验证分辨率是否正确
+            ret, first_frame = cap.read()
+            if ret and first_frame is not None:
+                actual_height, actual_width = first_frame.shape[:2]
+                # 如果OpenCV报告的尺寸与实际读取不符，以实际为准
+                if actual_width != width or actual_height != height:
+                    print(f"   ⚠️  检测到分辨率不一致，已自动修正:")
+                    print(f"      报告值: {width}x{height}")
+                    print(f"      实际值: {actual_width}x{actual_height}")
+                    width = actual_width
+                    height = actual_height
+                
+                # 重置到开头
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+            # 方法2：验证帧数的合理性并纠正
+            total_frames = reported_frames
+            
+            # 合理性判断标准：
+            # 1. 文件较大(>10MB)但帧数很少(<100) → 可疑
+            # 2. 计算出的时长异常短(<3秒)且文件大 → 可疑
+            estimated_duration = total_frames / fps if fps > 0 else 0
+            is_frame_count_suspicious = (
+                (file_size_mb > 10 and total_frames < 100) or  # 大文件但少帧
+                (file_size_mb > 5 and estimated_duration < 3) or  # 时长过短
+                (total_frames < 10)  # 帧数极少
+            )
+
+            if is_frame_count_suspicious:
+                print(f"   ⚠️  检测到帧数可能不准确:")
+                print(f"      OpenCV报告: {reported_frames} 帧")
+                print(f"      文件大小: {file_size_mb:.1f} MB")
+                print(f"      估算时长: {estimated_duration:.2f}s")
+                
+                # 启用备用方案：完全逐帧计数（最准确）
+                total_frames = self._get_accurate_frame_count(cap, show_progress=True)
+
+            # 计算最终时长
+            if fps > 0 and total_frames > 0:
                 duration = total_frames / fps
             else:
                 duration = 0.0
@@ -140,6 +196,58 @@ class VideoFrameExtractor:
             return self.video_info
         finally:
             cap.release()
+
+    def _get_accurate_frame_count(self, cap: Any, show_progress: bool = False) -> int:
+        """
+        准确获取视频总帧数的备用方法
+        
+        使用完全逐帧计数（最准确）
+        对于大文件会显示进度提示
+        
+        Args:
+            cap: 已打开的VideoCapture对象
+            show_progress: 是否显示进度信息
+            
+        Returns:
+            实际的总帧数
+        """
+        # 重置到开头
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        
+        count = 0
+        
+        if show_progress:
+            print(f"      📊 正在进行完整帧扫描...")
+            start_time = time.time()
+        
+        while True:
+            ret, _ = cap.read()
+            if not ret:
+                break
+            count += 1
+            
+            # 每1000帧显示一次进度
+            if show_progress and count % 1000 == 0:
+                elapsed = time.time() - start_time
+                speed = count / elapsed if elapsed > 0 else 0
+                print(f"      ⏳ 已扫描 {count} 帧 ({speed:.0f} 帧/秒)...")
+        
+        if show_progress:
+            elapsed = time.time() - start_time
+            print(f"      ✅ 扫描完成: {count} 帧 (耗时 {elapsed:.1f}s)")
+        
+        return count
+
+    def _count_all_frames_slow(self, cap: Any) -> int:
+        """完全逐帧计数（最慢但最准确，仅在其他方法都失败时使用）"""
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        count = 0
+        while True:
+            ret, _ = cap.read()
+            if not ret:
+                break
+            count += 1
+        return count
 
     def validate_config(self) -> List[str]:
         """验证配置参数，返回警告/错误列表"""
@@ -356,38 +464,50 @@ class VideoFrameExtractor:
 
         extracted_files: List[str] = []
         self.extracted_count = 0
-        last_pos = -1
 
+        # 使用逐帧遍历方式，避免 cap.set() 在 H.264/H.265 等编码下
+        # 只能定位到关键帧（I-frame）而导致后续帧重复的问题
         try:
-            for idx, (target_frame, timestamp) in enumerate(frame_indices, 1):
-                # 优化：如果目标帧在当前位置之后不远处，直接读取
-                # 否则跳转到指定位置
-                if target_frame < last_pos or target_frame - last_pos > 10:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            frame_iter = iter(frame_indices)
+            target_frame, target_timestamp = next(frame_iter)
 
+            current_frame_idx = 0
+            while True:
                 ret, frame = cap.read()
                 if not ret:
-                    print(f"\n⚠️  无法读取第 {target_frame} 帧，跳过")
-                    continue
+                    break
 
-                last_pos = target_frame
+                # 检查当前帧是否是需要提取的目标帧
+                if current_frame_idx == target_frame:
+                    # 处理帧
+                    processed_frame = self.process_frame(frame)
 
-                # 处理帧
-                processed_frame = self.process_frame(frame)
+                    # 保存帧
+                    filepath = self.save_frame(processed_frame, self.extracted_count + 1, target_timestamp)
+                    extracted_files.append(filepath)
+                    self.extracted_count += 1
 
-                # 保存帧
-                filepath = self.save_frame(processed_frame, idx, timestamp)
-                extracted_files.append(filepath)
-                self.extracted_count += 1
+                    # 显示进度
+                    if self.config.show_progress:
+                        progress = (self.extracted_count / total_to_extract) * 100
+                        bar_length = 40
+                        filled = int(bar_length * self.extracted_count // total_to_extract)
+                        bar = '=' * filled + '-' * (bar_length - filled)
+                        sys.stdout.write(f'\r   进度: [{bar}] {progress:5.1f}% ({self.extracted_count}/{total_to_extract})')
+                        sys.stdout.flush()
 
-                # 显示进度
-                if self.config.show_progress:
-                    progress = (idx / total_to_extract) * 100
-                    bar_length = 40
-                    filled = int(bar_length * idx // total_to_extract)
-                    bar = '=' * filled + '-' * (bar_length - filled)
-                    sys.stdout.write(f'\r   进度: [{bar}] {progress:5.1f}% ({idx}/{total_to_extract})')
-                    sys.stdout.flush()
+                    # 移动到下一个目标帧
+                    try:
+                        target_frame, target_timestamp = next(frame_iter)
+                    except StopIteration:
+                        # 所有目标帧已提取完毕
+                        break
+
+                current_frame_idx += 1
+
+                # 安全保护：如果已经超过最后一个目标帧很多帧，提前退出
+                if target_frame and current_frame_idx > target_frame + 1000:
+                    break
 
         except KeyboardInterrupt:
             print(f"\n\n⚠️  用户中断，已提取 {self.extracted_count} 帧")

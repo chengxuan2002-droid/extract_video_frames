@@ -104,6 +104,7 @@ class TestVideoFrameExtractor:
             ("测试10: 灰度转换", self.test_grayscale_functionality),
             ("测试11: 参数验证", self.test_parameter_validation),
             ("测试12: 仅查看信息模式", self.test_info_only_mode),
+            ("测试13: 帧内容去重验证（核心bug回归测试）", self.test_no_duplicate_frames),
         ]
 
         for test_name, test_func in tests:
@@ -260,7 +261,7 @@ class TestVideoFrameExtractor:
             input_video=self.test_video_path,
             output_dir=output_dir,
             image_format='png',
-            count=5,
+            frame_count=5,
             show_progress=False
         )
         extractor = VideoFrameExtractor(config)
@@ -283,7 +284,7 @@ class TestVideoFrameExtractor:
             input_video=self.test_video_path,
             output_dir=output_dir,
             resize=(320, 240),
-            count=3,
+            frame_count=3,
             show_progress=False
         )
         extractor = VideoFrameExtractor(config)
@@ -301,12 +302,13 @@ class TestVideoFrameExtractor:
     def test_grayscale_functionality(self):
         """测试灰度转换功能"""
         import cv2
+        import numpy as np
         output_dir = os.path.join(self.test_dir, "test_grayscale")
         config = ExtractConfig(
             input_video=self.test_video_path,
             output_dir=output_dir,
             grayscale=True,
-            count=3,
+            frame_count=3,
             show_progress=False
         )
         extractor = VideoFrameExtractor(config)
@@ -314,11 +316,15 @@ class TestVideoFrameExtractor:
 
         assert result['success'], "提取应该成功"
 
-        # 验证图片是灰度图（单通道）
+        # 验证图片是灰度图（R=G=B，即所有通道值相同）
         for f in result['files']:
             img = cv2.imread(f)
-            assert len(img.shape) == 2 or img.shape[2] == 1, \
-                f"图片应为灰度图（单通道），实际shape: {img.shape}"
+            # OpenCV保存时会将灰度图转为BGR格式，但每个通道的值应该相同
+            if len(img.shape) == 3:
+                b, g, r = cv2.split(img)
+                # 检查三个通道是否几乎相同（考虑压缩误差）
+                assert np.allclose(b, g, atol=5) and np.allclose(g, r, atol=5), \
+                    f"图片应为灰度图（R=G=B），但通道值差异过大: {f}"
 
         print(f"   成功转换为灰度图，共{len(result['files'])}张图片")
 
@@ -331,8 +337,10 @@ class TestVideoFrameExtractor:
             show_progress=False
         )
         extractor1 = VideoFrameExtractor(config1)
+        # 需要先获取video_info才能验证时间范围
+        _ = extractor1.get_video_info()
         warnings1 = extractor1.validate_config()
-        assert any('错误' in w for w in warnings1), "应检测到时间超出范围的错误"
+        assert any('错误' in w for w in warnings1), f"应检测到时间超出范围的错误，实际warnings: {warnings1}"
 
         # 测试无效的帧数
         config2 = ExtractConfig(
@@ -342,7 +350,7 @@ class TestVideoFrameExtractor:
         )
         extractor2 = VideoFrameExtractor(config2)
         warnings2 = extractor2.validate_config()
-        assert any('错误' in w for w in warnings2), "应检测到负数帧数的错误"
+        assert any('错误' in w for w in warnings2), f"应检测到负数帧数的错误，实际warnings: {warnings2}"
 
         print("   参数验证正常工作，能检测出错误配置")
 
@@ -360,6 +368,50 @@ class TestVideoFrameExtractor:
 
         print(f"   成功获取视频信息而不进行抽帧")
         print(f"   信息: {info}")
+
+    def test_no_duplicate_frames(self):
+        """
+        核心bug回归测试：验证抽取的帧内容不重复
+        修复问题：H.264/H.265编码视频中，cap.set()只能定位到关键帧，
+        导致后续抽取的帧都是同一张图片
+        """
+        import cv2
+        import numpy as np
+
+        output_dir = os.path.join(self.test_dir, "test_no_duplicate")
+        # 使用count模式均匀抽取20帧（覆盖整个10秒视频）
+        config = ExtractConfig(
+            input_video=self.test_video_path,
+            output_dir=output_dir,
+            frame_count=20,
+            show_progress=False
+        )
+        extractor = VideoFrameExtractor(config)
+        result = extractor.extract()
+
+        assert result['success'], "提取应该成功"
+        assert result['extracted_count'] == 20, f"应抽取20帧，实际为{result['extracted_count']}"
+
+        # 读取所有抽取的图片并比较内容
+        frames = []
+        for f in result['files']:
+            img = cv2.imread(f)
+            assert img is not None, f"无法读取图片: {f}"
+            frames.append(img)
+
+        # 验证相邻帧之间有明显差异（因为测试视频有渐变色）
+        duplicate_count = 0
+        for i in range(1, len(frames)):
+            diff = cv2.absdiff(frames[i-1], frames[i])
+            diff_mean = np.mean(diff)
+            if diff_mean < 5:  # 差异极小视为重复
+                duplicate_count += 1
+
+        assert duplicate_count == 0, \
+            f"发现{duplicate_count}对重复帧！帧内容几乎相同，说明seek定位不准确"
+
+        print(f"   ✅ 抽取的{len(frames)}帧全部互不相同（无重复帧）")
+        print(f"   相邻帧平均差异验证通过")
 
     def print_summary(self):
         """打印测试结果汇总"""
