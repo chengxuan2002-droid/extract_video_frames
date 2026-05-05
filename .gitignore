@@ -1,0 +1,57 @@
+# 视频抽帧工具 - Git忽略配置
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# 虚拟环境
+.venv/
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 测试输出
+test_output/
+frames/
+batch_output/
+demo_*/
+keyframes_for_report/
+keyframes_summary.md
+
+# Firecrawl临时文件
+.firecrawl/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 日志
+*.log
+
+# 临时文件
+tmp/
+temp/
